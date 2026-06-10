@@ -35,7 +35,9 @@ const formatUptime = (seconds) => {
 };
 
 export default function App() {
-  const [config, setConfig] = useState(null);
+  const [systemConfig, setSystemConfig] = useState(null);
+  const [deviceId, setDeviceId] = useState('');
+  const [applications, setApplications] = useState([]);
   const [isConnected, setIsConnected] = useState(false);
   const [activeTab, setActiveTab] = useState('info');
   const [mediaFiles, setMediaFiles] = useState([]);
@@ -51,6 +53,7 @@ export default function App() {
 
   const ws = useRef(null);
   const pendingRequests = useRef({});
+  const subscribedDetailIds = useRef(new Set());
   const nextId = useRef(1);
   const HOST = window.location.hostname === 'localhost' ? '127.0.0.1' : window.location.hostname;
   const API_BASE = `http://${HOST}:5000`;
@@ -65,14 +68,14 @@ export default function App() {
     ws.current = new WebSocket(WS_URL);
     ws.current.onopen = () => {
       setIsConnected(true);
+      subscribedDetailIds.current = new Set();
       // Subscribe to topics (current state will be sent immediately)
       request('subscribe', { topic: 'configuration' });
+      request('subscribe', { topic: 'application-list' });
       request('subscribe', { topic: 'media' });
       request('subscribe', { topic: 'processor-temperature' });
       request('subscribe', { topic: 'backend-status' });
       request('subscribe', { topic: 'environment' });
-      // Fetch initial state
-      request('getConfig', {}, (result) => updateLocalState(result));
       request('getAllMedia', {}, (result) => setMediaFiles(result.files || []));
       request('getStatus', {}, (result) => setAppStatus(result));
       request('getProcessorTemperature', {}, (result) => setProcessorTemperature(result.processor_temperature));
@@ -89,7 +92,9 @@ export default function App() {
         }
       } else if (data.type === 'publish') {
         // Topic-based publish from server
-        if (data.topic === 'configuration') updateLocalState(data.params);
+        if (data.topic === 'configuration') applySystemState(data.params || {});
+        if (data.topic === 'application-list') applyApplicationList(data.params || {});
+        if (data.topic === 'application-detail') applyApplicationDetail(data.params || {});
         if (data.topic === 'media') setMediaFiles(data.params?.files || []);
         if (data.topic === 'processor-temperature') setProcessorTemperature(data.params?.processor_temperature || null);
         if (data.topic === 'backend-status') setBackendStatus(data.params || {});
@@ -103,11 +108,62 @@ export default function App() {
     };
   };
 
-  const updateLocalState = (conf) => {
-    setConfig(conf);
-    if (editingApp) setEditingApp(conf.applications.find(a => a.id === editingApp.id) || null);
-    if (editingSystemConfig) setEditingSystemConfig({ ...conf['system-configuration'] });
-    if (editingDeviceId !== null) setEditingDeviceId(conf.device_id || '');
+  const subscribeApplicationDetail = (appId) => {
+    if (!appId || subscribedDetailIds.current.has(appId)) return;
+    subscribedDetailIds.current.add(appId);
+    request('subscribe', { topic: 'application-detail', id: appId });
+  };
+
+  const applySystemState = (payload) => {
+    const nextSystemConfig = payload?.['system-configuration'] || {};
+    const nextDeviceId = payload?.device_id || '';
+
+    setSystemConfig(nextSystemConfig);
+    setDeviceId(nextDeviceId);
+
+    setEditingSystemConfig((prev) => (prev ? { ...nextSystemConfig } : prev));
+    setEditingDeviceId((prev) => (prev !== null ? nextDeviceId : prev));
+  };
+
+  const applyApplicationList = (payload) => {
+    const nextList = Array.isArray(payload?.applications) ? payload.applications : [];
+    const nextIds = new Set(nextList.map((app) => app?.id).filter(Boolean));
+
+    setApplications((prev) => {
+      const byId = new Map(prev.map((app) => [app.id, app]));
+      return nextList.map((summary) => {
+        const previous = byId.get(summary.id) || {};
+        return { ...summary, ...previous };
+      });
+    });
+
+    subscribedDetailIds.current.forEach((id) => {
+      if (!nextIds.has(id)) {
+        subscribedDetailIds.current.delete(id);
+      }
+    });
+
+    nextList.forEach((app) => subscribeApplicationDetail(app?.id));
+  };
+
+  const applyApplicationDetail = (detail) => {
+    if (!detail?.id) return;
+
+    setApplications((prev) => {
+      const index = prev.findIndex((app) => app.id === detail.id);
+      if (index === -1) {
+        return [...prev, detail];
+      }
+
+      const next = [...prev];
+      next[index] = { ...next[index], ...detail };
+      return next;
+    });
+
+    setEditingApp((prev) => {
+      if (!prev || prev.id !== detail.id) return prev;
+      return { ...prev, ...detail };
+    });
   };
 
   /** Send a request and optionally handle the response via callback */
@@ -142,7 +198,7 @@ export default function App() {
   };
 
   const moveApplication = (appId, direction) => {
-    const orderedApps = getOrderedApplications(config.applications);
+    const orderedApps = getOrderedApplications(applications);
     const currentIndex = orderedApps.findIndex((app) => app.id === appId);
     if (currentIndex === -1) return;
 
@@ -157,13 +213,7 @@ export default function App() {
 
     changedApps.forEach((app) => sendCommand('updateApp', app));
 
-    setConfig((prev) => {
-      if (!prev) return prev;
-      return {
-        ...prev,
-        applications: reorderedApps
-      };
-    });
+    setApplications(reorderedApps);
   };
 
   const handleFileUpload = async (e) => {
@@ -179,9 +229,9 @@ export default function App() {
     e.target.value = null;
   };
 
-  if (!config) return <div className="min-h-screen bg-gray-950 flex items-center justify-center text-blue-500 font-black uppercase tracking-widest animate-pulse">Connecting...</div>;
+  if (!systemConfig) return <div className="min-h-screen bg-gray-950 flex items-center justify-center text-blue-500 font-black uppercase tracking-widest animate-pulse">Connecting...</div>;
 
-  const orderedApplications = getOrderedApplications(config.applications);
+  const orderedApplications = getOrderedApplications(applications);
 
   // ==========================================
   // VIEW: ADD NEW APP
@@ -761,7 +811,7 @@ export default function App() {
                 <h2 className="text-[10px] font-black text-gray-500 uppercase tracking-widest italic">System Settings</h2>
                 <button onClick={() => { 
                   sendCommand('updateSystemConfig', editingSystemConfig); 
-                  if (editingDeviceId !== null && editingDeviceId !== config.device_id) {
+                  if (editingDeviceId !== null && editingDeviceId !== deviceId) {
                     sendCommand('setDeviceId', { device_id: editingDeviceId });
                   }
                 }} className="bg-blue-600 px-5 py-1 rounded text-xs font-black uppercase italic">Save</button>
@@ -840,7 +890,7 @@ export default function App() {
                  </div>
                 <div className="flex justify-between items-center py-3 border-b border-gray-800">
                   <span className="text-[10px] font-black text-gray-500 uppercase tracking-widest">Device ID</span>
-                  <span className="text-sm font-bold text-gray-200">{config.device_id || '—'}</span>
+                  <span className="text-sm font-bold text-gray-200">{deviceId || '—'}</span>
                 </div>
                 <div className="flex justify-between items-center py-3">
                   <span className="text-[10px] font-black text-gray-500 uppercase tracking-widest">Connection</span>
@@ -856,7 +906,7 @@ export default function App() {
         <button onClick={() => { setActiveTab('info'); request('getStatus', {}, (result) => setAppStatus(result)); }} className={`flex-1 py-3 text-[10px] font-black uppercase tracking-[0.2em] transition-all rounded-full ${activeTab === 'info' ? 'bg-blue-600 text-white shadow-lg' : 'text-gray-500'}`}>Info</button>
         <button onClick={() => setActiveTab('dashboard')} className={`flex-1 py-3 text-[10px] font-black uppercase tracking-[0.2em] transition-all rounded-full ${activeTab === 'dashboard' ? 'bg-blue-600 text-white shadow-lg' : 'text-gray-500'}`}>Apps</button>
         <button onClick={() => setActiveTab('media')} className={`flex-1 py-3 text-[10px] font-black uppercase tracking-[0.2em] transition-all rounded-full ${activeTab === 'media' ? 'bg-blue-600 text-white shadow-lg' : 'text-gray-500'}`}>Library</button>
-        <button onClick={() => { setActiveTab('settings'); setEditingSystemConfig({ ...config['system-configuration'] }); setEditingDeviceId(config.device_id || ''); }} className={`flex-1 py-3 text-[10px] font-black uppercase tracking-[0.2em] transition-all rounded-full ${activeTab === 'settings' ? 'bg-blue-600 text-white shadow-lg' : 'text-gray-500'}`}>Settings</button>
+        <button onClick={() => { setActiveTab('settings'); setEditingSystemConfig({ ...systemConfig }); setEditingDeviceId(deviceId || ''); }} className={`flex-1 py-3 text-[10px] font-black uppercase tracking-[0.2em] transition-all rounded-full ${activeTab === 'settings' ? 'bg-blue-600 text-white shadow-lg' : 'text-gray-500'}`}>Settings</button>
       </nav>
     </div>
   );
